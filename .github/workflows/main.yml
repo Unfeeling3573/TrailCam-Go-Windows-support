@@ -1,48 +1,29 @@
-name: Build Windows executable
+name: Build Windows Executable
 
 on:
   push:
-    paths:
-      - "camera_app.py"
-      - "requirements.txt"
-      - ".github/workflows/build-windows.yml"
-  pull_request:
-    paths:
-      - "camera_app.py"
-      - "requirements.txt"
-      - ".github/workflows/build-windows.yml"
+    branches: [ main ]
   workflow_dispatch:
-
-permissions:
-  contents: read
 
 jobs:
   build:
-    runs-on: windows-2022
+    runs-on: windows-latest
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Installer la chaîne Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: "3.11"
-          cache: pip
-          cache-dependency-path: requirements.txt
+          targets: x86_64-pc-windows-msvc
 
-      - name: Upgrade pip
-        run: python -m pip install --upgrade pip
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
 
-      - name: Install application and build dependencies
-        run: python -m pip install -r requirements.txt pyinstaller
+      - name: Compiler l'exécutable Windows
+        run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Build standalone Windows executable
-        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name CameraApp --collect-all bleak camera_app.py
-
-      - name: Upload executable
+      - name: Publier l'artefact
         uses: actions/upload-artifact@v4
         with:
-          name: CameraApp-windows-x64
-          path: dist/CameraApp.exe
-          if-no-files-found: error
-          retention-days: 14
+          name: TrailCam-Go-Windows-Rust
+          path: target/x86_64-pc-windows-msvc/release/trailcam-go.exe
