@@ -144,7 +144,7 @@ pub fn load_config() -> (AppConfig, Option<String>) {
             if let Some(s) = v.as_str() {
                 *target = s.to_string();
             } else {
-                invalid_keys.push(key);
+                invalid_keys.push(key.to_string());
             }
         }
     };
