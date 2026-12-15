@@ -2,6 +2,7 @@
 
 mod ble;
 mod config;
+mod discovery;
 mod network;
 mod parser;
 mod ui;

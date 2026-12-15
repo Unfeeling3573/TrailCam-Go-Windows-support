@@ -14,7 +14,7 @@ pub struct FileRecord {
     pub kind: String,
 }
 
-/// Normalise les formats courants JSON, HTML et texte brut en entrées de fichiers.
+/// Normalise les formats courants JSON, XML Novatek, HTML et texte brut en entrées de fichiers.
 pub fn parse_file_records(payload: &str) -> Result<Vec<FileRecord>, String> {
     let items: Vec<Value> = match serde_json::from_str::<Value>(payload) {
         Ok(Value::Array(arr)) => arr,
@@ -37,25 +37,31 @@ pub fn parse_file_records(payload: &str) -> Result<Vec<FileRecord>, String> {
         }
         Ok(_) => {
             return Err(
-                "Format de réponse non reconnu : attendez une liste JSON, un index HTML ou une liste de noms"
+                "Format de réponse non reconnu : attendez une liste JSON, un index HTML/XML ou une liste de noms"
                     .to_string(),
             )
         }
         Err(_) => {
-            let links = extract_html_links(payload);
-            if !links.is_empty() {
-                links
+            let xml_items = extract_xml_files(payload);
+            if !xml_items.is_empty() {
+                xml_items
             } else {
-                payload
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| {
-                        !line.is_empty()
-                            && !line.starts_with('#')
-                            && !line.starts_with("//")
-                    })
-                    .map(|line| Value::String(line.to_string()))
-                    .collect()
+                let links = extract_html_links(payload);
+                if !links.is_empty() {
+                    links
+                } else {
+                    payload
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| {
+                            !line.is_empty()
+                                && !line.starts_with('#')
+                                && !line.starts_with("//")
+                                && !line.starts_with('<')
+                        })
+                        .map(|line| Value::String(line.to_string()))
+                        .collect()
+                }
             }
         }
     };
@@ -138,6 +144,64 @@ fn first_str(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> String {
         .unwrap_or_default()
 }
 
+/// Extrait les entrées `<File><NAME>...</NAME><FPATH>...</FPATH><SIZE>...</SIZE></File>` des caméras Novatek / TrailCam Go.
+fn extract_xml_files(payload: &str) -> Vec<Value> {
+    let document = Html::parse_fragment(payload);
+    let Ok(file_sel) = Selector::parse("file") else {
+        return Vec::new();
+    };
+    let name_sel = Selector::parse("name").ok();
+    let fpath_sel = Selector::parse("fpath").ok();
+    let size_sel = Selector::parse("size").ok();
+
+    let mut out = Vec::new();
+    for file_el in document.select(&file_sel) {
+        let name = name_sel
+            .as_ref()
+            .and_then(|s| file_el.select(s).next())
+            .map(|e| e.text().collect::<Vec<_>>().join("").trim().to_string())
+            .unwrap_or_default();
+
+        let raw_fpath = fpath_sel
+            .as_ref()
+            .and_then(|s| file_el.select(s).next())
+            .map(|e| e.text().collect::<Vec<_>>().join("").trim().to_string())
+            .unwrap_or_default();
+
+        let size_str = size_sel
+            .as_ref()
+            .and_then(|s| file_el.select(s).next())
+            .map(|e| e.text().collect::<Vec<_>>().join("").trim().to_string())
+            .unwrap_or_default();
+
+        if name.is_empty() && raw_fpath.is_empty() {
+            continue;
+        }
+
+        // Convertit "A:\DCIM\100MEDIA\IMAG0001.JPG" en "/DCIM/100MEDIA/IMAG0001.JPG"
+        let clean_path = raw_fpath
+            .trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == ':')
+            .replace('\\', "/");
+
+        let final_name = if !name.is_empty() {
+            name
+        } else {
+            clean_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&clean_path)
+                .to_string()
+        };
+
+        out.push(serde_json::json!({
+            "name": final_name,
+            "path": if clean_path.is_empty() { final_name.clone() } else { clean_path },
+            "size": size_str,
+        }));
+    }
+    out
+}
+
 fn extract_html_links(payload: &str) -> Vec<Value> {
     let document = Html::parse_fragment(payload);
     let Ok(selector) = Selector::parse("a[href]") else {
@@ -154,7 +218,12 @@ fn extract_html_links(payload: &str) -> Vec<Value> {
             continue;
         }
 
-        let title: String = element.text().collect::<Vec<_>>().join("").trim().to_string();
+        let title: String = element
+            .text()
+            .collect::<Vec<_>>()
+            .join("")
+            .trim()
+            .to_string();
         let name = if title.is_empty() {
             let leaf = href.rsplit('/').next().unwrap_or(href);
             percent_decode_str(leaf).decode_utf8_lossy().to_string()

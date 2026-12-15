@@ -3,9 +3,11 @@ use crate::config::{
     camera_url, colors, config_file_path, load_config, save_config, AppConfig, APP_TITLE,
     MAX_FILES, MAX_LOG_CHARS,
 };
-use crate::network::{
-    build_http_client, download_one, http_get_limited, open_rtsp_stream,
+use crate::discovery::{
+    apply_network_camera_to_config, inspect_ble_gatt_services, run_full_discovery,
+    DiscoveredBleCamera, DiscoveredNetworkCamera, DiscoveryReport,
 };
+use crate::network::{build_http_client, download_one, http_get_limited, open_rtsp_stream};
 use crate::parser::{format_size, parse_file_records, FileRecord};
 use chrono::Local;
 use eframe::egui::{
@@ -27,7 +29,16 @@ enum ActiveTab {
 enum JobResult {
     Files(Vec<FileRecord>),
     Status,
-    Download { completed: usize, total: usize },
+    Download {
+        completed: usize,
+        total: usize,
+    },
+    Discovery(DiscoveryReport),
+    BleGattInspected {
+        mac: String,
+        service_uuid: String,
+        char_uuid: String,
+    },
     Simple,
 }
 
@@ -62,6 +73,9 @@ pub struct CameraApp {
     progress_label: String,
     log_text: String,
     modal: Option<DialogModal>,
+    discovery_open: bool,
+    include_all_ble: bool,
+    discovery_report: Option<DiscoveryReport>,
 }
 
 impl CameraApp {
@@ -86,9 +100,12 @@ impl CameraApp {
             progress_label: "Prêt".to_string(),
             log_text: String::new(),
             modal: None,
+            discovery_open: false,
+            include_all_ble: false,
+            discovery_report: None,
         };
 
-        app.append_log("Prêt. Renseignez la caméra dans l’onglet Paramètres.");
+        app.append_log("Prêt. Utilisez « Rechercher des caméras » ou l’onglet Paramètres.");
         if let Some(err) = load_error {
             app.append_log(&format!("Erreur de configuration : {err}"));
             app.modal = Some(DialogModal {
@@ -128,26 +145,63 @@ impl CameraApp {
                 }
                 AppEvent::Done(result) => {
                     self.busy = false;
-                    self.online = true;
                     match result {
                         JobResult::Files(rows) => {
+                            self.online = true;
                             self.files = rows;
                             self.selected_indices.clear();
                             self.last_clicked_index = None;
                             self.progress_label = "Terminé".to_string();
                         }
                         JobResult::Status => {
+                            self.online = true;
                             self.progress_label = "Terminé".to_string();
-                            self.append_log(
-                                "État reçu. La réponse brute est affichée ci-dessus.",
-                            );
+                            self.append_log("État reçu. La réponse brute est affichée ci-dessus.");
                         }
                         JobResult::Download { completed, total } => {
+                            self.online = true;
                             self.progress_value = 100.0;
                             self.progress_label =
                                 format!("{completed}/{total} fichiers enregistrés");
                         }
+                        JobResult::Discovery(report) => {
+                            if !report.network_cameras.is_empty() {
+                                self.online = true;
+                            }
+                            self.progress_value = 100.0;
+                            self.progress_label = format!(
+                                "{} BLE · {} IP détectée(s)",
+                                report.ble_devices.len(),
+                                report.network_cameras.len()
+                            );
+                            self.discovery_report = Some(report);
+                        }
+                        JobResult::BleGattInspected {
+                            mac,
+                            service_uuid,
+                            char_uuid,
+                        } => {
+                            if let Some(report) = &mut self.discovery_report {
+                                if let Some(dev) =
+                                    report.ble_devices.iter_mut().find(|d| d.mac_address == mac)
+                                {
+                                    dev.service_uuid = service_uuid.clone();
+                                    dev.char_uuid = char_uuid.clone();
+                                    dev.gatt_probed = true;
+                                }
+                            }
+                            self.config.ble_mac_address = mac.clone();
+                            self.config.ble_uuid_service = service_uuid.clone();
+                            self.config.ble_uuid_char = char_uuid.clone();
+                            self.draft_config = self.config.clone();
+                            let _ = save_config(&self.config);
+                            self.progress_label = "UUID GATT enregistrés".to_string();
+                            self.append_log(&format!(
+                                "BLE {mac} configuré : service={service_uuid}, char={char_uuid}"
+                            ));
+                        }
                         JobResult::Simple => {
+                            self.online = true;
                             self.progress_label = "Terminé".to_string();
                         }
                     }
@@ -197,6 +251,73 @@ impl CameraApp {
         });
     }
 
+    fn trigger_discovery(&mut self, ctx: &Context) {
+        self.discovery_open = true;
+        let include_all = self.include_all_ble;
+        self.start_job(
+            ctx,
+            "Recherche des caméras TrailCam Go (BLE + Wi-Fi)...",
+            move |tx, ctx_inner| async move {
+                let report = run_full_discovery(include_all, |msg| {
+                    let _ = tx.send(AppEvent::Log(msg));
+                    ctx_inner.request_repaint();
+                })
+                .await?;
+                Ok(JobResult::Discovery(report))
+            },
+        );
+    }
+
+    fn trigger_ble_gatt_inspect(&mut self, ctx: &Context, mac: String) {
+        self.start_job(
+            ctx,
+            &format!("Inspection des services GATT de {mac}..."),
+            move |_tx, _ctx_inner| async move {
+                let (service_uuid, char_uuid) = inspect_ble_gatt_services(&mac).await?;
+                Ok(JobResult::BleGattInspected {
+                    mac,
+                    service_uuid,
+                    char_uuid,
+                })
+            },
+        );
+    }
+
+    fn apply_ble_device(&mut self, dev: &DiscoveredBleCamera) {
+        self.config.ble_mac_address = dev.mac_address.clone();
+        if !dev.service_uuid.is_empty() {
+            self.config.ble_uuid_service = dev.service_uuid.clone();
+        }
+        if !dev.char_uuid.is_empty() {
+            self.config.ble_uuid_char = dev.char_uuid.clone();
+        }
+        self.draft_config = self.config.clone();
+        let _ = save_config(&self.config);
+        self.append_log(&format!(
+            "Caméra BLE sélectionnée : {} ({})",
+            dev.name, dev.mac_address
+        ));
+    }
+
+    fn apply_network_camera(&mut self, cam: &DiscoveredNetworkCamera) {
+        apply_network_camera_to_config(&mut self.config, cam);
+        self.draft_config = self.config.clone();
+        let _ = save_config(&self.config);
+        self.online = true;
+        self.append_log(&format!(
+            "Profil réseau appliqué : {} ({})",
+            cam.profile_name, cam.ip
+        ));
+        self.modal = Some(DialogModal {
+            title: "Caméra configurée".to_string(),
+            body: format!(
+                "Les endpoints ({}) ont été enregistrés pour l'adresse {}.\n\nVous pouvez maintenant lister les fichiers ou ouvrir le direct.",
+                cam.profile_name, cam.ip
+            ),
+            is_error: false,
+        });
+    }
+
     fn trigger_wake_wifi(&mut self, ctx: &Context) {
         let mac = self.config.ble_mac_address.trim().to_string();
         let service = self.config.ble_uuid_service.trim().to_string();
@@ -210,7 +331,7 @@ impl CameraApp {
             );
             self.modal = Some(DialogModal {
                 title: "Connexion Wi-Fi".to_string(),
-                body: "Aucune trame Bluetooth n’est configurée.\n\nConnectez-vous au réseau Wi-Fi de la caméra, puis testez son état.".to_string(),
+                body: "Aucune trame Bluetooth n’est configurée.\n\nUtilisez « Rechercher des caméras » pour détecter l'appareil ou connectez-vous au réseau Wi-Fi de la caméra.".to_string(),
                 is_error: false,
             });
             return;
@@ -225,63 +346,79 @@ impl CameraApp {
             return;
         }
 
-        self.start_job(ctx, "Réveil Bluetooth en cours", move |tx, ctx_inner| async move {
-            send_ble_wakeup(&mac, &service, &char_uuid, &hex, |msg| {
-                let _ = tx.send(AppEvent::Log(msg));
-                ctx_inner.request_repaint();
-            })
-            .await?;
-            Ok(JobResult::Simple)
-        });
+        self.start_job(
+            ctx,
+            "Réveil Bluetooth en cours",
+            move |tx, ctx_inner| async move {
+                send_ble_wakeup(&mac, &service, &char_uuid, &hex, |msg| {
+                    let _ = tx.send(AppEvent::Log(msg));
+                    ctx_inner.request_repaint();
+                })
+                .await?;
+                Ok(JobResult::Simple)
+            },
+        );
     }
 
     fn trigger_check_status(&mut self, ctx: &Context) {
         let cfg = self.config.clone();
-        self.start_job(ctx, "Lecture de l’état caméra", move |tx, ctx_inner| async move {
-            let url = camera_url(
-                &cfg.cmd_get_status,
-                &cfg.camera_ip,
-                "CMD_GET_STATUS",
-                &HashMap::new(),
-            )?;
-            request_and_log(&url, &tx, &ctx_inner).await?;
-            Ok(JobResult::Status)
-        });
+        self.start_job(
+            ctx,
+            "Lecture de l’état caméra",
+            move |tx, ctx_inner| async move {
+                let url = camera_url(
+                    &cfg.cmd_get_status,
+                    &cfg.camera_ip,
+                    "CMD_GET_STATUS",
+                    &HashMap::new(),
+                )?;
+                request_and_log(&url, &tx, &ctx_inner).await?;
+                Ok(JobResult::Status)
+            },
+        );
     }
 
     fn trigger_take_photo(&mut self, ctx: &Context) {
         let cfg = self.config.clone();
-        self.start_job(ctx, "Déclenchement de la photo", move |tx, ctx_inner| async move {
-            let url = camera_url(
-                &cfg.cmd_take_photo,
-                &cfg.camera_ip,
-                "CMD_TAKE_PHOTO",
-                &HashMap::new(),
-            )?;
-            request_and_log(&url, &tx, &ctx_inner).await?;
-            Ok(JobResult::Simple)
-        });
+        self.start_job(
+            ctx,
+            "Déclenchement de la photo",
+            move |tx, ctx_inner| async move {
+                let url = camera_url(
+                    &cfg.cmd_take_photo,
+                    &cfg.camera_ip,
+                    "CMD_TAKE_PHOTO",
+                    &HashMap::new(),
+                )?;
+                request_and_log(&url, &tx, &ctx_inner).await?;
+                Ok(JobResult::Simple)
+            },
+        );
     }
 
     fn trigger_list_files(&mut self, ctx: &Context) {
         let cfg = self.config.clone();
-        self.start_job(ctx, "Lecture de la carte SD", move |tx, ctx_inner| async move {
-            let url = camera_url(
-                &cfg.cmd_list_files,
-                &cfg.camera_ip,
-                "CMD_LIST_FILES",
-                &HashMap::new(),
-            )?;
-            let body = request_and_log(&url, &tx, &ctx_inner).await?;
-            let rows = parse_file_records(&body)?;
-            if rows.len() >= MAX_FILES {
-                let _ = tx.send(AppEvent::Log(format!(
-                    "Liste limitée aux {MAX_FILES} premières entrées."
-                )));
-                ctx_inner.request_repaint();
-            }
-            Ok(JobResult::Files(rows))
-        });
+        self.start_job(
+            ctx,
+            "Lecture de la carte SD",
+            move |tx, ctx_inner| async move {
+                let url = camera_url(
+                    &cfg.cmd_list_files,
+                    &cfg.camera_ip,
+                    "CMD_LIST_FILES",
+                    &HashMap::new(),
+                )?;
+                let body = request_and_log(&url, &tx, &ctx_inner).await?;
+                let rows = parse_file_records(&body)?;
+                if rows.len() >= MAX_FILES {
+                    let _ = tx.send(AppEvent::Log(format!(
+                        "Liste limitée aux {MAX_FILES} premières entrées."
+                    )));
+                    ctx_inner.request_repaint();
+                }
+                Ok(JobResult::Files(rows))
+            },
+        );
     }
 
     fn trigger_open_stream(&mut self) {
@@ -389,7 +526,9 @@ impl CameraApp {
                 });
             }
             Err(err) => {
-                self.append_log(&format!("Impossible d’enregistrer la configuration : {err}"));
+                self.append_log(&format!(
+                    "Impossible d’enregistrer la configuration : {err}"
+                ));
                 self.modal = Some(DialogModal {
                     title: "Enregistrement impossible".to_string(),
                     body: format!(
@@ -448,6 +587,21 @@ impl eframe::App for CameraApp {
                 ui.horizontal(|ui| {
                     tab_button(ui, &mut self.tab, ActiveTab::Control, "Pilotage");
                     tab_button(ui, &mut self.tab, ActiveTab::Settings, "Paramètres");
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let scan_btn = Button::new(
+                            RichText::new("Rechercher des caméras")
+                                .size(13.0)
+                                .color(colors::AMBER_TEXT)
+                                .strong(),
+                        )
+                        .fill(colors::AMBER)
+                        .min_size(Vec2::new(185.0, 32.0));
+
+                        if ui.add_enabled(!self.busy, scan_btn).clicked() {
+                            self.trigger_discovery(ctx);
+                        }
+                    });
                 });
             });
 
@@ -459,8 +613,13 @@ impl eframe::App for CameraApp {
             )
             .show(ctx, |ui| match self.tab {
                 ActiveTab::Control => self.render_control_tab(ctx, ui),
-                ActiveTab::Settings => self.render_settings_tab(ui),
+                ActiveTab::Settings => self.render_settings_tab(ctx, ui),
             });
+
+        // Fenêtre de découverte automatique des caméras TrailCam Go
+        if self.discovery_open {
+            self.render_discovery_window(ctx);
+        }
 
         // Fenêtre modale d'information ou d'erreur
         if let Some(modal) = self.modal.clone() {
@@ -488,13 +647,9 @@ impl eframe::App for CameraApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(
-                                Button::new(
-                                    RichText::new("OK")
-                                        .color(colors::AMBER_TEXT)
-                                        .strong(),
-                                )
-                                .fill(colors::AMBER)
-                                .min_size(Vec2::new(84.0, 32.0)),
+                                Button::new(RichText::new("OK").color(colors::AMBER_TEXT).strong())
+                                    .fill(colors::AMBER)
+                                    .min_size(Vec2::new(84.0, 32.0)),
                             )
                             .clicked()
                         {
@@ -507,15 +662,272 @@ impl eframe::App for CameraApp {
 }
 
 impl CameraApp {
+    fn render_discovery_window(&mut self, ctx: &Context) {
+        let mut is_open = self.discovery_open;
+        let mut rescan_requested = false;
+        let mut gatt_inspect_mac: Option<String> = None;
+        let mut ble_to_apply: Option<DiscoveredBleCamera> = None;
+        let mut net_to_apply: Option<DiscoveredNetworkCamera> = None;
+
+        egui::Window::new("Détection automatique · Protocoles TrailCam Go")
+            .open(&mut is_open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(680.0)
+            .default_height(500.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(colors::SURFACE)
+                    .stroke(Stroke::new(1.0, colors::AMBER))
+                    .inner_margin(Margin::same(18.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(
+                        &mut self.include_all_ble,
+                        RichText::new("Afficher tous les appareils Bluetooth (sans filtre de nom)")
+                            .color(colors::SECONDARY)
+                            .size(12.5),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let btn = Button::new(
+                            RichText::new(if self.busy {
+                                "Recherche en cours..."
+                            } else {
+                                "Relancer le scan"
+                            })
+                            .color(colors::AMBER_TEXT)
+                            .strong(),
+                        )
+                        .fill(colors::AMBER)
+                        .min_size(Vec2::new(145.0, 30.0));
+
+                        if ui.add_enabled(!self.busy, btn).clicked() {
+                            rescan_requested = true;
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                let Some(report) = &self.discovery_report else {
+                    ui.label(
+                        RichText::new("Analyse du Bluetooth et du réseau local en cours...")
+                            .color(colors::SECONDARY),
+                    );
+                    return;
+                };
+
+                Frame::none()
+                    .fill(colors::RAISED)
+                    .inner_margin(Margin::symmetric(12.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Wi-Fi actif :")
+                                    .strong()
+                                    .color(colors::SECONDARY),
+                            );
+                            let ssid_label = report
+                                .wifi_ssid
+                                .as_deref()
+                                .unwrap_or("Non connecté à un point d'accès Wi-Fi");
+                            ui.label(RichText::new(ssid_label).color(colors::TEXT));
+                        });
+                    });
+
+                ui.add_space(12.0);
+
+                ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "1. Caméras Wi-Fi / IP détectées ({})",
+                                report.network_cameras.len()
+                            ))
+                            .size(14.0)
+                            .strong()
+                            .color(colors::TEXT),
+                        );
+                        ui.add_space(6.0);
+
+                        if report.network_cameras.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "Aucune caméra IP détectée (connectez-vous au Wi-Fi TrailCam_XXXX ou réveillez-la via BLE).",
+                                )
+                                .size(12.5)
+                                .color(colors::MUTED),
+                            );
+                        } else {
+                            for cam in &report.network_cameras {
+                                Frame::none()
+                                    .fill(colors::DEEP)
+                                    .stroke(Stroke::new(1.0, colors::LINE))
+                                    .inner_margin(Margin::same(10.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} — {}",
+                                                        cam.ip, cam.profile_name
+                                                    ))
+                                                    .strong()
+                                                    .color(colors::GREEN),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Liste : {}  |  Direct : {}",
+                                                        cam.cmd_list_files, cam.rtsp_url
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(colors::SECONDARY),
+                                                );
+                                            });
+
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(
+                                                            Button::new(
+                                                                RichText::new("Utiliser cette caméra")
+                                                                    .color(colors::AMBER_TEXT)
+                                                                    .strong(),
+                                                            )
+                                                            .fill(colors::AMBER),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        net_to_apply = Some(cam.clone());
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(6.0);
+                            }
+                        }
+
+                        ui.add_space(12.0);
+
+                        ui.label(
+                            RichText::new(format!(
+                                "2. Caméras Bluetooth Low Energy détectées ({})",
+                                report.ble_devices.len()
+                            ))
+                            .size(14.0)
+                            .strong()
+                            .color(colors::TEXT),
+                        );
+                        ui.add_space(6.0);
+
+                        if let Some(warn) = &report.ble_warning {
+                            ui.label(RichText::new(warn).size(12.0).color(colors::RED));
+                        } else if report.ble_devices.is_empty() {
+                            ui.label(
+                                RichText::new("Aucun périphérique BLE TrailCam détecté à portée.")
+                                    .size(12.5)
+                                    .color(colors::MUTED),
+                            );
+                        } else {
+                            for dev in &report.ble_devices {
+                                Frame::none()
+                                    .fill(colors::DEEP)
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if dev.is_likely_trailcam {
+                                            colors::AMBER
+                                        } else {
+                                            colors::LINE
+                                        },
+                                    ))
+                                    .inner_margin(Margin::same(10.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                let rssi_str = dev
+                                                    .rssi
+                                                    .map(|r| format!("{r} dBm"))
+                                                    .unwrap_or_else(|| "—".to_string());
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{}  ({})  ·  Signal : {}",
+                                                        dev.name, dev.mac_address, rssi_str
+                                                    ))
+                                                    .strong()
+                                                    .color(colors::TEXT),
+                                                );
+                                                let svc_info = if dev.service_uuid.is_empty() {
+                                                    "Service GATT non annoncé (cliquez sur Détecter UUID)".to_string()
+                                                } else if dev.char_uuid.is_empty() {
+                                                    format!("Service : {}", dev.service_uuid)
+                                                } else {
+                                                    format!(
+                                                        "Service : {} | Char : {}",
+                                                        dev.service_uuid, dev.char_uuid
+                                                    )
+                                                };
+                                                ui.label(
+                                                    RichText::new(svc_info)
+                                                        .size(11.5)
+                                                        .color(colors::SECONDARY),
+                                                );
+                                            });
+
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(Button::new("Sélectionner MAC"))
+                                                        .clicked()
+                                                    {
+                                                        ble_to_apply = Some(dev.clone());
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            !self.busy,
+                                                            Button::new("Détecter UUID GATT"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        gatt_inspect_mac =
+                                                            Some(dev.mac_address.clone());
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(6.0);
+                            }
+                        }
+                    });
+            });
+
+        self.discovery_open = is_open;
+
+        if rescan_requested {
+            self.trigger_discovery(ctx);
+        }
+        if let Some(mac) = gatt_inspect_mac {
+            self.trigger_ble_gatt_inspect(ctx, mac);
+        }
+        if let Some(dev) = ble_to_apply {
+            self.apply_ble_device(&dev);
+        }
+        if let Some(cam) = net_to_apply {
+            self.apply_network_camera(&cam);
+            self.discovery_open = false;
+        }
+    }
+
     fn render_control_tab(&mut self, ctx: &Context, ui: &mut egui::Ui) {
-        // En-tête + pastille d'état
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(APP_TITLE)
-                        .size(24.0)
-                        .color(colors::TEXT),
-                );
+                ui.label(RichText::new(APP_TITLE).size(24.0).color(colors::TEXT));
                 ui.label(
                     RichText::new("Connexion locale · Photos et vidéos")
                         .size(13.0)
@@ -543,7 +955,11 @@ impl CameraApp {
                             } else {
                                 "Hors ligne"
                             };
-                            ui.label(RichText::new(status_txt).size(12.0).color(colors::SECONDARY));
+                            ui.label(
+                                RichText::new(status_txt)
+                                    .size(12.0)
+                                    .color(colors::SECONDARY),
+                            );
                         });
                     });
             });
@@ -551,17 +967,25 @@ impl CameraApp {
 
         ui.add_space(14.0);
 
-        // Bannière vectorielle de la caméra en forêt
         draw_camera_scene(ui);
 
         ui.add_space(16.0);
 
-        // Grille d'actions (4 colonnes)
         let col_width = ((ui.available_width() - 36.0) / 4.0).max(160.0);
         Grid::new("actions_grid")
             .num_columns(4)
             .spacing([12.0, 10.0])
             .show(ui, |ui| {
+                if action_button(
+                    ui,
+                    col_width,
+                    "0. Rechercher caméras",
+                    "Scan BLE & Wi-Fi TrailCam Go",
+                    false,
+                    !self.busy,
+                ) {
+                    self.trigger_discovery(ctx);
+                }
                 if action_button(
                     ui,
                     col_width,
@@ -592,6 +1016,8 @@ impl CameraApp {
                 ) {
                     self.trigger_open_stream();
                 }
+                ui.end_row();
+
                 if action_button(
                     ui,
                     col_width,
@@ -602,8 +1028,6 @@ impl CameraApp {
                 ) {
                     self.trigger_take_photo(ctx);
                 }
-                ui.end_row();
-
                 if action_button(
                     ui,
                     col_width,
@@ -617,7 +1041,7 @@ impl CameraApp {
                 if action_button(
                     ui,
                     col_width,
-                    "5. Télécharger la sélection",
+                    "5. Télécharger sélection",
                     "Enregistrer dans captures_camera",
                     true,
                     !self.busy,
@@ -639,7 +1063,6 @@ impl CameraApp {
 
         ui.add_space(14.0);
 
-        // En-tête de la liste des fichiers
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Fichiers de la caméra")
@@ -659,7 +1082,6 @@ impl CameraApp {
 
         ui.add_space(6.0);
 
-        // Tableau des fichiers (sélection multiple + double-clic)
         let table_height = (ui.available_height() - 205.0).max(150.0);
         Frame::none()
             .fill(colors::SURFACE)
@@ -668,7 +1090,6 @@ impl CameraApp {
                 ui.set_min_height(table_height);
                 ui.set_max_height(table_height);
 
-                // En-tête du tableau
                 Frame::none()
                     .fill(colors::RAISED)
                     .inner_margin(Margin::symmetric(10.0, 7.0))
@@ -816,7 +1237,6 @@ impl CameraApp {
 
         ui.add_space(12.0);
 
-        // Barre de progression
         ui.horizontal(|ui| {
             let bar_width = (ui.available_width() - 210.0).max(160.0);
             ui.add_sized(
@@ -834,7 +1254,6 @@ impl CameraApp {
 
         ui.add_space(10.0);
 
-        // Journal de liaison
         ui.label(
             RichText::new("Journal de liaison")
                 .size(14.5)
@@ -864,24 +1283,36 @@ impl CameraApp {
             });
     }
 
-    fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            RichText::new("Paramètres caméra")
-                .size(24.0)
-                .color(colors::TEXT),
-        );
-        ui.label(
-            RichText::new(
-                "Modifiez les adresses et commandes puis enregistrez-les pour les prochains lancements.",
-            )
-            .size(13.0)
-            .color(colors::SECONDARY),
-        );
+    fn render_settings_tab(&mut self, ctx: &Context, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Paramètres caméra")
+                        .size(24.0)
+                        .color(colors::TEXT),
+                );
+                ui.label(
+                    RichText::new(
+                        "Modifiez les adresses et commandes ou lancez la détection automatique TrailCam Go.",
+                    )
+                    .size(13.0)
+                    .color(colors::SECONDARY),
+                );
+            });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled(!self.busy, Button::new("Détection automatique"))
+                    .clicked()
+                {
+                    self.trigger_discovery(ctx);
+                }
+            });
+        });
 
         ui.add_space(18.0);
 
         ui.columns(2, |cols| {
-            // Colonne gauche : Réseau et commandes HTTP
             Frame::none()
                 .fill(colors::SURFACE)
                 .stroke(Stroke::new(1.0, colors::LINE))
@@ -927,7 +1358,6 @@ impl CameraApp {
                     );
                 });
 
-            // Colonne droite : Réveil Bluetooth
             Frame::none()
                 .fill(colors::SURFACE)
                 .stroke(Stroke::new(1.0, colors::LINE))
@@ -1060,7 +1490,6 @@ fn setting_input(ui: &mut egui::Ui, label: &str, value: &mut String) {
     ui.add_space(8.0);
 }
 
-/// Dessine la scène vectorielle de forêt et la caméra de terrain au repos.
 fn draw_camera_scene(ui: &mut egui::Ui) {
     let width = ui.available_width();
     let height = 144.0;
@@ -1074,13 +1503,11 @@ fn draw_camera_scene(ui: &mut egui::Ui) {
     let y0 = rect.min.y;
     let horizon = y0 + 111.0;
 
-    // Ligne d'horizon
     painter.line_segment(
         [Pos2::new(x0, horizon), Pos2::new(x0 + width, horizon)],
         Stroke::new(1.0, Color32::from_rgb(0x34, 0x33, 0x2f)),
     );
 
-    // Silhouette de forêt
     let ridge_points = [
         Pos2::new(x0, horizon),
         Pos2::new(x0 + 62.0, y0 + 70.0),
@@ -1105,10 +1532,8 @@ fn draw_camera_scene(ui: &mut egui::Ui) {
         Stroke::NONE,
     ));
 
-    // Lune / soleil ambre
     painter.circle_filled(Pos2::new(x0 + width - 86.0, y0 + 31.0), 9.0, colors::AMBER);
 
-    // Textes descriptifs
     painter.text(
         Pos2::new(x0 + 28.0, y0 + 29.0),
         Align2::LEFT_CENTER,
@@ -1131,7 +1556,6 @@ fn draw_camera_scene(ui: &mut egui::Ui) {
         colors::MUTED,
     );
 
-    // Silhouette de la caméra et de son panneau solaire
     let cam_x = x0 + width - 190.0;
     let outline = Stroke::new(1.0, Color32::from_rgb(0x55, 0x50, 0x44));
     painter.rect(

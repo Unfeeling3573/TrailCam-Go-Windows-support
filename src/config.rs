@@ -98,7 +98,7 @@ pub fn config_file_path() -> PathBuf {
     app_data_dir().join("settings.json")
 }
 
-/// Charge les paramètres utilisateur en signalant d'éventuelles erreurs de lecture/format.
+/// Charge les paramètres utilisateur en signalant d'éventuelles erreurs de lecture ou de format.
 pub fn load_config() -> (AppConfig, Option<String>) {
     let mut config = AppConfig::default();
     let path = config_file_path();
@@ -163,7 +163,10 @@ pub fn load_config() -> (AppConfig, Option<String>) {
     if !invalid_keys.is_empty() {
         return (
             config,
-            Some(format!("Valeur invalide pour : {}", invalid_keys.join(", "))),
+            Some(format!(
+                "Valeur invalide pour : {}",
+                invalid_keys.join(", ")
+            )),
         );
     }
 

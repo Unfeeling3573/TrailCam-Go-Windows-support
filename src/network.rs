@@ -110,7 +110,12 @@ pub fn resolve_download_url(config: &AppConfig, row: &FileRecord) -> Result<Stri
     } else {
         "/"
     };
-    let joined = format!("{}{}{}", base.trim_end_matches('/'), separator, encoded_name);
+    let joined = format!(
+        "{}{}{}",
+        base.trim_end_matches('/'),
+        separator,
+        encoded_name
+    );
     camera_url(&joined, &config.camera_ip, "CMD_DOWNLOAD_BASE", &empty)
 }
 
@@ -308,7 +313,6 @@ fn find_media_player() -> Option<(String, bool)> {
         }
     }
 
-    // Emplacements standards sous Windows si non ajoutés au PATH
     #[cfg(target_os = "windows")]
     {
         let standard_vlc = [
